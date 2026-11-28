@@ -1,0 +1,30 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- File -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M30,40 L38,40 L44,46 L44,64 Q44,68 40,68 L30,68 Q26,68 26,64 L26,44 Q26,40 30,40 Z M38,40 L38,46 L44,46"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3" />
+    <!-- Freccia -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M49,54 L59,54 M55,50 L59,54 L55,58"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3" />
+    <!-- Pellicola -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M67,40 L78,40 Q82,40 82,44 L82,64 Q82,68 78,68 L67,68 Q63,68 63,64 L63,44 Q63,40 67,40 Z M68,40 L68,68 M77,40 L77,68"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3" />
+</vector>
