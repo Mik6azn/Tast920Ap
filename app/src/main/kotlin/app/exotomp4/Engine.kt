@@ -10,6 +10,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -219,6 +220,7 @@ object Engine {
 
     private fun scanDuration(ex: MediaExtractor, track: Int): Long {
         ex.selectTrack(track)
+        ex.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
         var last = 0L
         while (true) {
             val t = ex.sampleTime
@@ -595,6 +597,10 @@ object Engine {
     /** Esito dell'unione: err null = riuscita; info = dettagli per capire cosa è stato scritto. */
     class MuxOut(val err: String?, val info: String)
 
+    private const val NO_AUDIO = "nessun campione audio letto dal file audio"
+    private const val NO_VIDEO = "nessun campione video letto dal file video"
+    private const val NO_AUDIO_OUT = "il file creato NON contiene l'audio"
+
     private fun fmtMs(us: Long): String = "%.2f s".format(us / 1_000_000.0)
 
     private fun audioDesc(f: MediaFormat): String {
@@ -605,15 +611,128 @@ object Engine {
         return "$mime, $rate Hz, $ch canali, $csd"
     }
 
-    /** Unisce la traccia video di un file con la traccia audio di un altro, senza ricodificare. */
+    // ---- sorgenti dei campioni: il lettore di Android oppure il lettore interno
+
+    private abstract class Src {
+        abstract val name: String
+        abstract val maxSize: Int
+        abstract fun more(): Boolean
+        abstract fun time(): Long
+        abstract fun read(buf: ByteBuffer): Int
+        abstract fun isSync(): Boolean
+        abstract fun advance()
+        abstract fun stop()
+        abstract fun firstTime(): Long
+    }
+
+    private class ExSrc(private val ex: MediaExtractor) : Src() {
+        private var ended = false
+        private val first: Long = ex.sampleTime
+        override val name: String = "lettore di Android"
+        override val maxSize: Int = 0
+        override fun more(): Boolean = !ended && ex.sampleTime >= 0
+        override fun time(): Long = ex.sampleTime
+        override fun read(buf: ByteBuffer): Int = ex.readSampleData(buf, 0)
+        override fun isSync(): Boolean = (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+        override fun advance() {
+            ex.advance()
+        }
+        override fun stop() {
+            ended = true
+        }
+        override fun firstTime(): Long = first
+    }
+
+    private class Mp4Src(
+        private val ch: FileChannel, private val t: Mp4Track, private val fileSize: Long
+    ) : Src() {
+        private var i = 0
+        private val first: Long
+        override val name: String = "lettore interno"
+        override val maxSize: Int = t.maxSize
+
+        init {
+            var m = Long.MAX_VALUE
+            for (k in 0 until t.count) {
+                val p = t.ptsUs(k)
+                if (p < m) m = p
+            }
+            first = if (m == Long.MAX_VALUE) 0L else m
+        }
+
+        // i campioni che finirebbero oltre la fine del file (file incompleto) vengono saltati
+        override fun more(): Boolean = i < t.count && t.offset(i) + t.size(i) <= fileSize
+        override fun time(): Long = t.ptsUs(i)
+        override fun read(buf: ByteBuffer): Int {
+            val size = t.size(i)
+            if (size > buf.capacity()) return -1
+            buf.clear()
+            buf.limit(size)
+            var p = t.offset(i)
+            while (buf.hasRemaining()) {
+                val n = ch.read(buf, p)
+                if (n <= 0) return -1
+                p += n
+            }
+            return size
+        }
+        override fun isSync(): Boolean = t.isSync(i)
+        override fun advance() {
+            i++
+        }
+        override fun stop() {
+            i = t.count
+        }
+        override fun firstTime(): Long = first
+    }
+
+    /** File aperto con il lettore interno: lo stream va chiuso alla fine. */
+    private class Parsed(val stream: ParcelFileDescriptor.AutoCloseInputStream, val reader: Mp4Reader)
+
+    private fun openParsed(cr: ContentResolver, uri: Uri): Parsed? {
+        val pfd = try {
+            cr.openFileDescriptor(uri, "r")
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        val ins = ParcelFileDescriptor.AutoCloseInputStream(pfd)
+        return try {
+            Parsed(ins, Mp4Reader(ins.channel).parse())
+        } catch (e: Exception) {
+            try {
+                ins.close()
+            } catch (ignored: Exception) {
+            }
+            null
+        }
+    }
+
+    /**
+     * Unisce la traccia video di un file con la traccia audio di un altro, senza ricodificare.
+     * Primo tentativo con il lettore di Android; se da un file non arrivano campioni,
+     * secondo tentativo leggendo quel file con il lettore interno.
+     */
     fun mux(
         cr: ContentResolver, videoUri: Uri, audioUri: Uri, dst: Uri, outName: String,
         onPct: (Int) -> Unit
     ): MuxOut {
+        val first = muxAttempt(cr, videoUri, audioUri, dst, outName, false, false, onPct)
+        val e = first.err ?: return first
+        val retryV = e == NO_VIDEO
+        val retryA = e == NO_AUDIO || e == NO_AUDIO_OUT
+        if (!retryV && !retryA) return first
+        val second = muxAttempt(cr, videoUri, audioUri, dst, outName, retryV, retryA, onPct)
+        return MuxOut(second.err, "2° tentativo col lettore interno · " + second.info)
+    }
+
+    private fun muxAttempt(
+        cr: ContentResolver, videoUri: Uri, audioUri: Uri, dst: Uri, outName: String,
+        parserV: Boolean, parserA: Boolean, onPct: (Int) -> Unit
+    ): MuxOut {
         val holder = arrayOfNulls<Uri>(1)
         val diag = StringBuilder()
         var err: String? = try {
-            muxCore(cr, videoUri, audioUri, dst, outName, holder, diag, onPct)
+            muxCore(cr, videoUri, audioUri, dst, outName, holder, diag, parserV, parserA, onPct)
         } catch (e: IllegalArgumentException) {
             "codec non supportato da questo telefono (${e.message})"
         } catch (e: Exception) {
@@ -625,7 +744,7 @@ object Engine {
             val p = probe(cr, created)
             when {
                 p == null -> err = "il file creato non è leggibile"
-                !p.hasAudio -> err = "il file creato NON contiene l'audio"
+                !p.hasAudio -> err = NO_AUDIO_OUT
                 !p.hasVideo -> err = "il file creato NON contiene il video"
                 else -> diag.append(" · risultato: video + audio")
             }
@@ -636,7 +755,8 @@ object Engine {
 
     private fun muxCore(
         cr: ContentResolver, videoUri: Uri, audioUri: Uri, dst: Uri, outName: String,
-        holder: Array<Uri?>, diag: StringBuilder, onPct: (Int) -> Unit
+        holder: Array<Uri?>, diag: StringBuilder, parserV: Boolean, parserA: Boolean,
+        onPct: (Int) -> Unit
     ): String? {
         val vp = cr.openFileDescriptor(videoUri, "r") ?: return "non riesco ad aprire il video"
         val ap = cr.openFileDescriptor(audioUri, "r")
@@ -646,6 +766,8 @@ object Engine {
         }
         val vEx = MediaExtractor()
         val aEx = MediaExtractor()
+        var vParsed: Parsed? = null
+        var aParsed: Parsed? = null
         var outPfd: ParcelFileDescriptor? = null
         var muxer: MediaMuxer? = null
         try {
@@ -656,10 +778,52 @@ object Engine {
             if (vi < 0) return "nel file video non c'è una traccia video"
             if (ai < 0) return "nel file audio non c'è una traccia audio"
             vEx.selectTrack(vi)
+            vEx.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             aEx.selectTrack(ai)
+            aEx.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             val vf = vEx.getTrackFormat(vi)
             val af = aEx.getTrackFormat(ai)
+
+            // Il file audio lo leggo sempre anche col lettore interno: serve per la struttura
+            // nei dettagli e, se manca, per ricostruire la configurazione AAC.
+            val aP = openParsed(cr, audioUri)
+            aParsed = aP
+            val aTrack = aP?.reader?.track("soun")
             diag.append("audio: ").append(audioDesc(af))
+            if (aP != null) diag.append(" · struttura audio: ").append(aP.reader.structureText())
+            if (!af.containsKey("csd-0")) {
+                val asc = aTrack?.asc
+                if (asc != null) {
+                    af.setByteBuffer("csd-0", ByteBuffer.wrap(asc))
+                    diag.append(" · configurazione audio ricostruita")
+                }
+            }
+
+            val aSrc: Src
+            if (!parserA && aEx.sampleTime >= 0) {
+                aSrc = ExSrc(aEx)
+            } else {
+                if (aP == null || aTrack == null || aTrack.count == 0) {
+                    val why = aP?.reader?.error?.let { " ($it)" } ?: ""
+                    return "nessun campione audio, né col lettore di Android né con quello interno$why"
+                }
+                aSrc = Mp4Src(aP.stream.channel, aTrack, aP.reader.fileSize)
+            }
+
+            val vSrc: Src
+            if (!parserV && vEx.sampleTime >= 0) {
+                vSrc = ExSrc(vEx)
+            } else {
+                val vP = openParsed(cr, videoUri)
+                vParsed = vP
+                val vTrack = vP?.reader?.track("vide")
+                if (vP == null || vTrack == null || vTrack.count == 0) {
+                    return "nessun campione video, né col lettore di Android né con quello interno"
+                }
+                vSrc = Mp4Src(vP.stream.channel, vTrack, vP.reader.fileSize)
+                diag.append(" · lettura video: ").append(vSrc.name)
+            }
+            diag.append(" · lettura audio: ").append(aSrc.name)
 
             val out = createFile(cr, dst, outName) ?: return "non riesco a creare il file"
             holder[0] = out
@@ -671,40 +835,43 @@ object Engine {
             if (vf.containsKey(MediaFormat.KEY_ROTATION)) {
                 m.setOrientationHint(vf.getInteger(MediaFormat.KEY_ROTATION))
             }
-            val vTrack = m.addTrack(vf)
-            val aTrack = m.addTrack(af)
+            val vTrackOut = m.addTrack(vf)
+            val aTrackOut = m.addTrack(af)
             m.start()
 
-            val buf = ByteBuffer.allocate(max(4 shl 20, max(sizeHint(vf), sizeHint(af))))
+            val buf = ByteBuffer.allocate(maxOf(4 shl 20, sizeHint(vf), sizeHint(af), vSrc.maxSize, aSrc.maxSize))
             val info = MediaCodec.BufferInfo()
             val totalUs = max(durUs(vf), durUs(af))
             var lastPct = -1
-            var vT = vEx.sampleTime
-            var aT = aEx.sampleTime
             // Ogni traccia viene fatta partire da 0: se un file ha i tempi spostati
             // (succede con i flussi a pezzi), l'audio finirebbe fuori dal video.
-            val vBase = max(0L, vT)
-            val aBase = max(0L, aT)
+            val vBase = max(0L, vSrc.firstTime())
+            val aBase = max(0L, aSrc.firstTime())
             var vCount = 0L
             var aCount = 0L
             var vLast = 0L
             var aLast = 0L
-            while (vT >= 0 || aT >= 0) {
-                val useV = vT >= 0 && (aT < 0 || vT - vBase <= aT - aBase)
-                val ex = if (useV) vEx else aEx
-                buf.clear()
-                val size = ex.readSampleData(buf, 0)
+            while (true) {
+                val vMore = vSrc.more()
+                val aMore = aSrc.more()
+                if (!vMore && !aMore) break
+                val useV = vMore && (!aMore || vSrc.time() - vBase <= aSrc.time() - aBase)
+                val src = if (useV) vSrc else aSrc
+                val size = src.read(buf)
                 if (size < 0) {
-                    if (useV) vT = -1 else aT = -1
+                    src.stop()
                     continue
                 }
-                val t = max(0L, ex.sampleTime - if (useV) vBase else aBase)
-                val flags =
-                    if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) MediaCodec.BUFFER_FLAG_SYNC_FRAME else 0
+                if (size == 0) {
+                    src.advance()
+                    continue
+                }
+                val t = max(0L, src.time() - if (useV) vBase else aBase)
+                val flags = if (src.isSync()) MediaCodec.BUFFER_FLAG_SYNC_FRAME else 0
                 buf.position(0)
                 buf.limit(size)
                 info.set(0, size, t, flags)
-                m.writeSampleData(if (useV) vTrack else aTrack, buf, info)
+                m.writeSampleData(if (useV) vTrackOut else aTrackOut, buf, info)
                 if (useV) {
                     vCount++
                     vLast = t
@@ -712,8 +879,7 @@ object Engine {
                     aCount++
                     aLast = t
                 }
-                ex.advance()
-                if (useV) vT = ex.sampleTime else aT = ex.sampleTime
+                src.advance()
                 if (totalUs > 0) {
                     val pct = min(100L, t * 100 / totalUs).toInt()
                     if (pct != lastPct) {
@@ -722,11 +888,12 @@ object Engine {
                     }
                 }
             }
+            if (aCount == 0L) return NO_AUDIO
+            if (vCount == 0L) return NO_VIDEO
             m.stop()
             onPct(100)
             diag.append(" · campioni audio $aCount (inizio ${fmtMs(aBase)}, fine ${fmtMs(aLast)})")
             diag.append(" · campioni video $vCount (inizio ${fmtMs(vBase)}, fine ${fmtMs(vLast)})")
-            if (aCount == 0L) return "nessun campione audio letto dal file audio"
             return null
         } finally {
             try {
@@ -739,6 +906,12 @@ object Engine {
             }
             vEx.release()
             aEx.release()
+            for (ps in listOf(vParsed, aParsed)) {
+                try {
+                    ps?.stream?.close()
+                } catch (ignored: Exception) {
+                }
+            }
             try {
                 vp.close()
             } catch (ignored: Exception) {
