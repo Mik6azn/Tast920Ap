@@ -122,6 +122,10 @@ class MainActivity : Activity() {
         toggle.setOnCheckedChangeListener { _, checked -> deleteExo = checked }
         sw.addView(toggle)
         panel.addv(sw)
+        panel.addv(
+            tv("I .exo che non si possono convertire in MP4 vengono sempre eliminati.", 12f, c(R.color.text2)),
+            6
+        )
 
         val run = RunView()
         val btn = button("Unisci e converti", true) {}
@@ -253,7 +257,11 @@ class MainActivity : Activity() {
         panel.addv(btn)
         panel.addv(run.root)
         panel.addv(
-            tv("Tocca una riga con la freccia per abbinarla a mano.", 12f, c(R.color.text2)),
+            tv(
+                "Dopo un'unione riuscita i due file singoli vengono eliminati.\n" +
+                    "Tocca una riga con la freccia per abbinarla a mano.",
+                12f, c(R.color.text2)
+            ),
             10
         )
         return panel

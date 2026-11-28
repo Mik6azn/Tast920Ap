@@ -20,6 +20,7 @@ const val FILM = "\uD83C\uDF9E\uFE0F"
 const val NOTE = "\uD83C\uDFB5"
 const val CHECK = "\u2713"
 const val WARN = "\u26A0"
+const val TRASH = "\uD83D\uDDD1\uFE0F"
 
 data class Doc(val name: String, val size: Long, val uri: Uri)
 
@@ -295,7 +296,40 @@ object Engine {
     private class Group(val key: String) {
         val pieces = ArrayList<Piece>()
     }
-    private class Job(val label: String, val outName: String, val pieces: List<Piece>, val total: Long)
+    private class Job(
+        val label: String, val outName: String, val pieces: List<Piece>, val total: Long,
+        /** pezzi doppi (stessa posizione, più vecchi): non servono per l'unione */
+        val extra: List<Doc>
+    )
+
+    private fun tryDelete(cr: ContentResolver, uri: Uri): Boolean =
+        try {
+            DocumentsContract.deleteDocument(cr, uri)
+        } catch (e: Exception) {
+            false
+        }
+
+    /** Cancella i pezzi .exo indicati e dice com'è andata. */
+    private fun deleteExoPieces(cr: ContentResolver, docs: List<Doc>): String {
+        var ok = 0
+        for (d in docs) if (tryDelete(cr, d.uri)) ok++
+        val n = docs.size
+        val word = if (n == 1) "pezzo" else "pezzi"
+        return if (ok == n) ".exo eliminati ($n $word)" else ".exo eliminati $ok su $n (gli altri non si possono cancellare)"
+    }
+
+    /** true se il lettore interno trova almeno una traccia audio o video con dei campioni. */
+    private fun hasMediaInside(cr: ContentResolver, uri: Uri): Boolean {
+        val p = openParsed(cr, uri) ?: return false
+        try {
+            return p.reader.tracks.values.any { it.count > 0 }
+        } finally {
+            try {
+                p.stream.close()
+            } catch (ignored: Exception) {
+            }
+        }
+    }
 
     fun convert(
         cr: ContentResolver, src: Uri, dst: Uri, deleteExo: Boolean,
@@ -306,7 +340,8 @@ object Engine {
             if (!d.name.endsWith(".exo", true)) continue
             val m = EXO.matchEntire(d.name)
             if (m == null) {
-                item(Item(WARN, 1, d.name, "nome non riconosciuto, ignorato"))
+                val ok = tryDelete(cr, d.uri)
+                item(Item(TRASH, 1, d.name, "nome non riconosciuto\n" + if (ok) ".exo eliminato" else ".exo non si può cancellare"))
                 continue
             }
             val key = m.groupValues[1]
@@ -329,13 +364,19 @@ object Engine {
             }
             val ordered = byPos.values.sortedBy { it.pos }
             val head = ordered[0]
+            val allDocs = g.pieces.map { it.doc }
             if (head.pos != 0L) {
-                item(Item(WARN, 1, label, "manca il pezzo iniziale"))
+                item(Item(TRASH, 1, label, "manca il pezzo iniziale\n" + deleteExoPieces(cr, allDocs)))
                 continue
             }
             val header = readHeader(cr, head.doc.uri)
-            if (header == null || String(header, 4, 4, Charsets.ISO_8859_1) != "ftyp") {
-                item(Item(WARN, 1, label, "formato non MP4, saltato"))
+            if (header == null) {
+                // lettura non riuscita: il file potrebbe essere buono, non cancello
+                item(Item(WARN, 1, label, "non riesco a leggere il primo pezzo"))
+                continue
+            }
+            if (String(header, 4, 4, Charsets.ISO_8859_1) != "ftyp") {
+                item(Item(TRASH, 1, label, "formato non MP4\n" + deleteExoPieces(cr, allDocs)))
                 continue
             }
             var expected = 0L
@@ -348,10 +389,11 @@ object Engine {
                 expected = p.pos + p.doc.size
             }
             if (gapAt >= 0L) {
-                item(Item(WARN, 1, label, "buco nei dati a byte $gapAt, saltato"))
+                item(Item(TRASH, 1, label, "buco nei dati a byte $gapAt\n" + deleteExoPieces(cr, allDocs)))
                 continue
             }
-            jobs.add(Job(label, "${g.key}.MP4", ordered, expected))
+            val used = ordered.map { it.doc }.toSet()
+            jobs.add(Job(label, "${g.key}.MP4", ordered, expected, allDocs.filter { it !in used }))
         }
         if (jobs.isEmpty()) {
             progress("Nessun video da creare", 100)
@@ -390,13 +432,19 @@ object Engine {
                 val sizeOk = sizeOf(cr, out) == job.total
                 val pr = probe(cr, out)
                 val readable = pr != null && pr.kind != "none"
+                if (sizeOk && !readable && !hasMediaInside(cr, out)) {
+                    // copia riuscita ma dentro non c'è né audio né video: file inutile
+                    tryDelete(cr, out)
+                    val docs = job.pieces.map { it.doc } + job.extra
+                    item(Item(TRASH, 1, job.label, "né video né audio\n" + deleteExoPieces(cr, docs)))
+                    continue
+                }
                 val kind = if (pr != null) kindLabel(pr.kind) else "tipo non riconosciuto"
                 var sub = "$kind · ${job.pieces.size} pezzi · ${"%.1f".format(job.total / 1048576.0)} MB"
                 if (pr != null) sub += "\n" + durFmt(pr.seconds, pr.format)
                 if (deleteExo) {
                     if (sizeOk && readable) {
-                        for (p in job.pieces) deleteDoc(cr, p.doc.uri)
-                        sub += " · .exo eliminati"
+                        sub += " · " + deleteExoPieces(cr, job.pieces.map { it.doc } + job.extra)
                     } else {
                         sub += " · .exo NON eliminati (controllo fallito)"
                     }
@@ -560,7 +608,14 @@ object Engine {
                 val d = fmt(v.sec) + (if (v.sec != a.sec) " / " + fmt(a.sec) else "") +
                     listOf(v.format, a.format).filter { it.isNotEmpty() }.joinToString(" + ").let { if (it.isEmpty()) "" else " · $it" }
                 val why = byNumber[v]?.let { "\nscelto per numero vicino (${signed(it)}) tra più audio compatibili" } ?: ""
-                item(Item(CHECK, 0, title, "$d$why\n${res.info}"))
+                val gone = ArrayList<String>()
+                for (doc in listOf(v.doc, a.doc)) if (tryDelete(cr, doc.uri)) gone.add(doc.name)
+                val delText = when (gone.size) {
+                    2 -> "file singoli eliminati: ${gone[0]}, ${gone[1]}"
+                    1 -> "eliminato solo ${gone[0]} (l'altro non si può cancellare)"
+                    else -> "file singoli NON eliminati (non si possono cancellare)"
+                }
+                item(Item(CHECK, 0, title, "$d$why\n$delText\n${res.info}"))
             } else {
                 item(Item(WARN, 1, title, "${res.err}\n${res.info}"))
             }
