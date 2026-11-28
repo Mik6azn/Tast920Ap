@@ -22,7 +22,14 @@ const val WARN = "\u26A0"
 
 data class Doc(val name: String, val size: Long, val uri: Uri)
 
-data class Probe(val hasVideo: Boolean, val hasAudio: Boolean, val videoUs: Long, val audioUs: Long) {
+data class Probe(
+    val hasVideo: Boolean, val hasAudio: Boolean, val videoUs: Long, val audioUs: Long,
+    val videoFmt: String = "", val audioFmt: String = ""
+) {
+    /** Formato leggibile, es. "H.264 1920×1080 + AAC 44,1 kHz 2 ch". */
+    val format: String
+        get() = listOf(videoFmt, audioFmt).filter { it.isNotEmpty() }.joinToString(" + ")
+
     val kind: String
         get() = if (hasVideo && hasAudio) "both" else if (hasVideo) "video" else if (hasAudio) "audio" else "none"
 
@@ -38,12 +45,39 @@ data class Probe(val hasVideo: Boolean, val hasAudio: Boolean, val videoUs: Long
 }
 
 /** File da portare nella modalità manuale. */
-data class Tap(val uri: Uri, val name: String, val seconds: Int, val isVideo: Boolean, val hint: String = "")
+data class Tap(
+    val uri: Uri, val name: String, val seconds: Int, val isVideo: Boolean,
+    val hint: String = "", val format: String = ""
+)
 
 /** Una riga dell'elenco dei risultati. tone: 0 ok, 1 avviso, 2 neutro, 3 evidenziato. */
 data class Item(val lead: String, val tone: Int, val title: String, val sub: String, val tap: Tap? = null)
 
-private class Entry(val doc: Doc, val sec: Int)
+private class Entry(val doc: Doc, val sec: Int, val format: String = "")
+
+/** Nome breve del codec. */
+fun codecName(mime: String): String = when (mime) {
+    "video/avc" -> "H.264"
+    "video/hevc" -> "H.265"
+    "video/x-vnd.on2.vp8" -> "VP8"
+    "video/x-vnd.on2.vp9" -> "VP9"
+    "video/av01" -> "AV1"
+    "video/mp4v-es" -> "MPEG-4"
+    "audio/mp4a-latm" -> "AAC"
+    "audio/opus" -> "Opus"
+    "audio/vorbis" -> "Vorbis"
+    "audio/mpeg" -> "MP3"
+    "audio/ac3" -> "AC-3"
+    "audio/eac3" -> "E-AC-3"
+    "audio/flac" -> "FLAC"
+    else -> mime
+}
+
+/** Riga "durata · formato" per un file. */
+fun durFmt(sec: Int, format: String): String {
+    val d = if (sec > 0) fmt(sec) else "durata ?"
+    return if (format.isEmpty()) d else "$d · $format"
+}
 
 fun fmt(sec: Int): String =
     if (sec >= 3600) "%d:%02d:%02d".format(sec / 3600, (sec % 3600) / 60, sec % 60)
@@ -211,6 +245,8 @@ object Engine {
             var a = false
             var vu = 0L
             var au = 0L
+            var vFmt = ""
+            var aFmt = ""
             for (i in 0 until ex.trackCount) {
                 val f = ex.getTrackFormat(i)
                 val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
@@ -220,14 +256,26 @@ object Engine {
                 var d = durUs(f)
                 if (d <= 0L) d = scanDuration(ex, i)
                 if (isV) {
+                    if (!v) {
+                        val w = if (f.containsKey(MediaFormat.KEY_WIDTH)) f.getInteger(MediaFormat.KEY_WIDTH) else 0
+                        val h = if (f.containsKey(MediaFormat.KEY_HEIGHT)) f.getInteger(MediaFormat.KEY_HEIGHT) else 0
+                        vFmt = codecName(mime) + if (w > 0 && h > 0) " ${w}\u00D7$h" else ""
+                    }
                     v = true
                     vu = max(vu, d)
                 } else {
+                    if (!a) {
+                        val rate = if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE)) f.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
+                        val ch = if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 0
+                        aFmt = codecName(mime) +
+                            (if (rate > 0) " " + String.format(java.util.Locale.US, "%.1f", rate / 1000.0).replace(".0", "").replace('.', ',') + " kHz" else "") +
+                            (if (ch > 0) " $ch ch" else "")
+                    }
                     a = true
                     au = max(au, d)
                 }
             }
-            return Probe(v, a, vu, au)
+            return Probe(v, a, vu, au, vFmt, aFmt)
         } catch (e: Exception) {
             return null
         } finally {
@@ -342,6 +390,7 @@ object Engine {
                 val readable = pr != null && pr.kind != "none"
                 val kind = if (pr != null) kindLabel(pr.kind) else "tipo non riconosciuto"
                 var sub = "$kind · ${job.pieces.size} pezzi · ${"%.1f".format(job.total / 1048576.0)} MB"
+                if (pr != null) sub += "\n" + durFmt(pr.seconds, pr.format)
                 if (deleteExo) {
                     if (sizeOk && readable) {
                         for (p in job.pieces) deleteDoc(cr, p.doc.uri)
@@ -386,62 +435,110 @@ object Engine {
                 continue
             }
             when (p.kind) {
-                "video" -> videos.add(Entry(f, p.seconds))
-                "audio" -> audios.add(Entry(f, p.seconds))
+                "video" -> videos.add(Entry(f, p.seconds, p.format))
+                "audio" -> audios.add(Entry(f, p.seconds, p.format))
                 "both" -> complete.add(f)
                 else -> unreadable.add(f)
             }
         }
 
-        // Elenco "nome (durata)" dei file indicati
-        fun nameList(es: List<Entry>): String = es.joinToString(", ") { "${it.doc.name} (${fmt(it.sec)})" }
+        // ---- numero iniziale del nome (es. 7.MP4 -> 7): flussi creati insieme hanno spesso numeri vicini
+        val idMax = 2L
+        fun idOf(e: Entry): Long? = e.doc.name.substringBefore('.').toLongOrNull()
+        fun idDiff(from: Entry, to: Entry): Long? {
+            val x = idOf(from) ?: return null
+            val y = idOf(to) ?: return null
+            return y - x
+        }
+        fun signed(d: Long): String = if (d >= 0) "+$d" else "\u2212${-d}"
+        fun compatible(v: Entry, a: Entry): Boolean = abs(v.sec - a.sec) <= tol
+
+        // Elenco "nome (durata, numero ±n)" dei file indicati, rispetto al file di riferimento
+        fun nameList(ref: Entry, es: List<Entry>): String = es.joinToString(", ") { e ->
+            val d = idDiff(ref, e)
+            "${e.doc.name} (${fmt(e.sec)}" + (if (d != null) ", numero ${signed(d)}" else "") + ")"
+        }
 
         // Il file più vicino come durata, anche fuori tolleranza
-        fun closest(target: Int, pool: List<Entry>): String {
-            val best = pool.minByOrNull { abs(it.sec - target) } ?: return ""
-            val diff = best.sec - target
+        fun closest(ref: Entry, pool: List<Entry>): String {
+            val best = pool.minByOrNull { abs(it.sec - ref.sec) } ?: return ""
+            val diff = best.sec - ref.sec
             val sign = if (diff >= 0) "+" else "\u2212"
-            return "il più vicino è ${best.doc.name} (${fmt(best.sec)}, $sign${abs(diff)} s)"
+            val d = idDiff(ref, best)
+            return "il più vicino è ${best.doc.name} (${fmt(best.sec)}, $sign${abs(diff)} s" +
+                (if (d != null) ", numero ${signed(d)}" else "") + ")"
         }
 
         class Open(val e: Entry, val isVideo: Boolean, val sub: String, val hint: String, val tone: Int)
 
         val pairs = ArrayList<Pair<Entry, Entry>>()
-        val open = ArrayList<Open>()
-        val vCand = videos.map { v -> audios.filter { abs(it.sec - v.sec) <= tol } }
-        val aCand = audios.map { a -> videos.filter { abs(a.sec - it.sec) <= tol } }
-        val pairedAudio = HashSet<Int>()
-        for ((i, v) in videos.withIndex()) {
-            val cand = vCand[i]
-            if (cand.size == 1 && aCand[audios.indexOf(cand[0])].size == 1) {
-                pairs.add(Pair(v, cand[0]))
-                pairedAudio.add(audios.indexOf(cand[0]))
+        val byNumber = HashMap<Entry, Long>()
+        val freeV = videos.toMutableList()
+        val freeA = audios.toMutableList()
+
+        fun take(v: Entry, a: Entry) {
+            pairs.add(Pair(v, a))
+            freeV.remove(v)
+            freeA.remove(a)
+        }
+
+        var changed = true
+        while (changed) {
+            changed = false
+            // 1) un solo audio compatibile per durata, e quell'audio va bene solo per questo video
+            for (v in freeV.toList()) {
+                val cand = freeA.filter { compatible(v, it) }
+                if (cand.size == 1 && freeV.count { compatible(it, cand[0]) } == 1) {
+                    take(v, cand[0])
+                    changed = true
+                }
+            }
+            if (changed) continue
+            // 2) spareggio sul numero: tra gli audio compatibili per durata, quello col numero
+            //    più vicino (al massimo $idMax), solo se è l'unico più vicino e vale anche al contrario
+            for (v in freeV.toList()) {
+                val ranked = freeA.filter { compatible(v, it) }
+                    .mapNotNull { a -> idDiff(v, a)?.let { Pair(a, abs(it)) } }
+                    .filter { it.second <= idMax }
+                    .sortedBy { it.second }
+                if (ranked.isEmpty()) continue
+                if (ranked.size > 1 && ranked[1].second == ranked[0].second) continue
+                val a = ranked[0].first
+                val rivals = freeV.filter { compatible(it, a) }
+                    .mapNotNull { w -> idDiff(w, a)?.let { Pair(w, abs(it)) } }
+                    .sortedBy { it.second }
+                if (rivals.isEmpty() || rivals[0].first !== v) continue
+                if (rivals.size > 1 && rivals[1].second == rivals[0].second) continue
+                byNumber[v] = idDiff(v, a) ?: 0L
+                take(v, a)
+                changed = true
+                break
             }
         }
-        for ((i, v) in videos.withIndex()) {
-            val cand = vCand[i]
-            if (cand.size == 1 && pairedAudio.contains(audios.indexOf(cand[0]))) continue
+
+        val open = ArrayList<Open>()
+        for (v in freeV) {
+            val cand = freeA.filter { compatible(v, it) }
             if (cand.isEmpty()) {
-                val near = closest(v.sec, audios)
+                val near = closest(v, freeA)
                 val sub = if (near.isEmpty()) "nessun audio abbinabile" else "nessun audio compatibile · $near"
                 open.add(Open(v, true, sub, near.replaceFirstChar { it.uppercase() }, 2))
             } else {
-                val names = nameList(cand)
-                val others = cand.flatMap { a -> aCand[audios.indexOf(a)] }.filter { it !== v }.distinct()
+                val names = nameList(v, cand)
+                val others = cand.flatMap { a -> freeV.filter { compatible(it, a) } }.filter { it !== v }.distinct()
                 var sub = if (cand.size == 1) "audio compatibile: $names" else "audio compatibili: $names"
                 if (others.isNotEmpty()) sub += " · conteso con ${others.joinToString(", ") { it.doc.name }}"
                 open.add(Open(v, true, sub, "Compatibili: $names", 1))
             }
         }
-        for ((j, a) in audios.withIndex()) {
-            if (pairedAudio.contains(j)) continue
-            val cand = aCand[j]
+        for (a in freeA) {
+            val cand = freeV.filter { compatible(it, a) }
             if (cand.isEmpty()) {
-                val near = closest(a.sec, videos)
+                val near = closest(a, freeV)
                 val sub = if (near.isEmpty()) "nessun video abbinabile" else "nessun video compatibile · $near"
                 open.add(Open(a, false, sub, near.replaceFirstChar { it.uppercase() }, 2))
             } else {
-                val names = nameList(cand)
+                val names = nameList(a, cand)
                 val sub = if (cand.size == 1) "video compatibile: $names" else "video compatibili: $names"
                 open.add(Open(a, false, sub, "Compatibili: $names", 1))
             }
@@ -453,15 +550,17 @@ object Engine {
             val label = "Coppia ${i + 1} di ${pairs.size}"
             progress(label, i * 100 / pairs.size)
             val outName = "${baseName(v.doc.name)}+${baseName(a.doc.name)}.MP4"
-            val err = mux(cr, v.doc.uri, a.doc.uri, dst, outName) { pct ->
+            val res = mux(cr, v.doc.uri, a.doc.uri, dst, outName) { pct ->
                 progress(label, (i * 100 + pct) / pairs.size)
             }
             val title = "${v.doc.name} + ${a.doc.name}"
-            if (err == null) {
-                val d = fmt(v.sec) + if (v.sec != a.sec) " / " + fmt(a.sec) else ""
-                item(Item(CHECK, 0, title, d))
+            if (res.err == null) {
+                val d = fmt(v.sec) + (if (v.sec != a.sec) " / " + fmt(a.sec) else "") +
+                    listOf(v.format, a.format).filter { it.isNotEmpty() }.joinToString(" + ").let { if (it.isEmpty()) "" else " · $it" }
+                val why = byNumber[v]?.let { "\nscelto per numero vicino (${signed(it)}) tra più audio compatibili" } ?: ""
+                item(Item(CHECK, 0, title, "$d$why\n${res.info}"))
             } else {
-                item(Item(WARN, 1, title, err))
+                item(Item(WARN, 1, title, "${res.err}\n${res.info}"))
             }
         }
         progress(if (pairs.isEmpty()) "Nessuna coppia trovata" else "Finito", 100)
@@ -469,7 +568,8 @@ object Engine {
         for (o in open.sortedBy { it.tone }) {
             val lead = if (o.isVideo) FILM else NOTE
             val title = "${o.e.doc.name} (${fmt(o.e.sec)})"
-            item(Item(lead, o.tone, title, o.sub, Tap(o.e.doc.uri, o.e.doc.name, o.e.sec, o.isVideo, o.hint)))
+            val sub = if (o.e.format.isEmpty()) o.sub else "${o.e.format}\n${o.sub}"
+            item(Item(lead, o.tone, title, sub, Tap(o.e.doc.uri, o.e.doc.name, o.e.sec, o.isVideo, o.hint, o.e.format)))
         }
         for (d in complete) {
             item(Item(FILM + NOTE, 2, d.name, "completo, escluso"))
@@ -492,27 +592,51 @@ object Engine {
     private fun sizeHint(f: MediaFormat): Int =
         if (f.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) f.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
 
+    /** Esito dell'unione: err null = riuscita; info = dettagli per capire cosa è stato scritto. */
+    class MuxOut(val err: String?, val info: String)
+
+    private fun fmtMs(us: Long): String = "%.2f s".format(us / 1_000_000.0)
+
+    private fun audioDesc(f: MediaFormat): String {
+        val mime = f.getString(MediaFormat.KEY_MIME) ?: "?"
+        val rate = if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE)) f.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
+        val ch = if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 0
+        val csd = if (f.containsKey("csd-0")) "csd sì" else "csd NO"
+        return "$mime, $rate Hz, $ch canali, $csd"
+    }
+
     /** Unisce la traccia video di un file con la traccia audio di un altro, senza ricodificare. */
     fun mux(
         cr: ContentResolver, videoUri: Uri, audioUri: Uri, dst: Uri, outName: String,
         onPct: (Int) -> Unit
-    ): String? {
+    ): MuxOut {
         val holder = arrayOfNulls<Uri>(1)
-        val err: String? = try {
-            muxCore(cr, videoUri, audioUri, dst, outName, holder, onPct)
+        val diag = StringBuilder()
+        var err: String? = try {
+            muxCore(cr, videoUri, audioUri, dst, outName, holder, diag, onPct)
         } catch (e: IllegalArgumentException) {
             "codec non supportato da questo telefono (${e.message})"
         } catch (e: Exception) {
             "errore: ${e.message ?: e.javaClass.simpleName}"
         }
         val created = holder[0]
+        if (err == null && created != null) {
+            // Controllo il file appena scritto: deve contenere davvero video e audio
+            val p = probe(cr, created)
+            when {
+                p == null -> err = "il file creato non è leggibile"
+                !p.hasAudio -> err = "il file creato NON contiene l'audio"
+                !p.hasVideo -> err = "il file creato NON contiene il video"
+                else -> diag.append(" · risultato: video + audio")
+            }
+        }
         if (err != null && created != null) deleteDoc(cr, created)
-        return err
+        return MuxOut(err, diag.toString())
     }
 
     private fun muxCore(
         cr: ContentResolver, videoUri: Uri, audioUri: Uri, dst: Uri, outName: String,
-        holder: Array<Uri?>, onPct: (Int) -> Unit
+        holder: Array<Uri?>, diag: StringBuilder, onPct: (Int) -> Unit
     ): String? {
         val vp = cr.openFileDescriptor(videoUri, "r") ?: return "non riesco ad aprire il video"
         val ap = cr.openFileDescriptor(audioUri, "r")
@@ -535,6 +659,7 @@ object Engine {
             aEx.selectTrack(ai)
             val vf = vEx.getTrackFormat(vi)
             val af = aEx.getTrackFormat(ai)
+            diag.append("audio: ").append(audioDesc(af))
 
             val out = createFile(cr, dst, outName) ?: return "non riesco a creare il file"
             holder[0] = out
@@ -556,8 +681,16 @@ object Engine {
             var lastPct = -1
             var vT = vEx.sampleTime
             var aT = aEx.sampleTime
+            // Ogni traccia viene fatta partire da 0: se un file ha i tempi spostati
+            // (succede con i flussi a pezzi), l'audio finirebbe fuori dal video.
+            val vBase = max(0L, vT)
+            val aBase = max(0L, aT)
+            var vCount = 0L
+            var aCount = 0L
+            var vLast = 0L
+            var aLast = 0L
             while (vT >= 0 || aT >= 0) {
-                val useV = vT >= 0 && (aT < 0 || vT <= aT)
+                val useV = vT >= 0 && (aT < 0 || vT - vBase <= aT - aBase)
                 val ex = if (useV) vEx else aEx
                 buf.clear()
                 val size = ex.readSampleData(buf, 0)
@@ -565,11 +698,20 @@ object Engine {
                     if (useV) vT = -1 else aT = -1
                     continue
                 }
-                val t = ex.sampleTime
+                val t = max(0L, ex.sampleTime - if (useV) vBase else aBase)
                 val flags =
                     if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) MediaCodec.BUFFER_FLAG_SYNC_FRAME else 0
+                buf.position(0)
+                buf.limit(size)
                 info.set(0, size, t, flags)
                 m.writeSampleData(if (useV) vTrack else aTrack, buf, info)
+                if (useV) {
+                    vCount++
+                    vLast = t
+                } else {
+                    aCount++
+                    aLast = t
+                }
                 ex.advance()
                 if (useV) vT = ex.sampleTime else aT = ex.sampleTime
                 if (totalUs > 0) {
@@ -582,6 +724,9 @@ object Engine {
             }
             m.stop()
             onPct(100)
+            diag.append(" · campioni audio $aCount (inizio ${fmtMs(aBase)}, fine ${fmtMs(aLast)})")
+            diag.append(" · campioni video $vCount (inizio ${fmtMs(vBase)}, fine ${fmtMs(vLast)})")
+            if (aCount == 0L) return "nessun campione audio letto dal file audio"
             return null
         } finally {
             try {

@@ -178,15 +178,15 @@ class MainActivity : Activity() {
             startJob(run, btn) {
                 val outName = "${baseName(v.name)}+${baseName(a.name)}.MP4"
                 ui { run.show("Unisco video e audio", 0) }
-                val err = Engine.mux(contentResolver, v.uri, a.uri, d, outName) { pct ->
+                val res = Engine.mux(contentResolver, v.uri, a.uri, d, outName) { pct ->
                     ui { run.show("Unisco video e audio", pct) }
                 }
                 ui {
-                    if (err == null) {
+                    if (res.err == null) {
                         run.show("Finito", 100)
-                        run.add(Item(CHECK, 0, outName, "video e audio uniti"))
+                        run.add(Item(CHECK, 0, outName, "video e audio uniti\n${res.info}"))
                     } else {
-                        run.add(Item(WARN, 1, outName, err))
+                        run.add(Item(WARN, 1, outName, "${res.err}\n${res.info}"))
                     }
                 }
             }
@@ -281,7 +281,9 @@ class MainActivity : Activity() {
         if (t != null) {
             s.name.text = t.name
             s.name.setTextColor(c(R.color.text))
-            s.dur.text = if (t.seconds > 0) "Durata ${fmt(t.seconds)}" else "Durata non disponibile"
+            s.dur.text = if (t.seconds > 0) "Durata ${durFmt(t.seconds, t.format)}"
+            else if (t.format.isNotEmpty()) "Durata non disponibile · ${t.format}"
+            else "Durata non disponibile"
             s.card.background = box(c(R.color.surface), c(R.color.border), 12)
         } else {
             s.name.text = "Nessun file scelto"
@@ -337,7 +339,8 @@ class MainActivity : Activity() {
             val p = Engine.probe(contentResolver, uri)
             ui {
                 val sec = p?.seconds ?: 0
-                if (isVideo) mVideo = Tap(uri, name, sec, true) else mAudio = Tap(uri, name, sec, false)
+                val f = p?.format ?: ""
+                if (isVideo) mVideo = Tap(uri, name, sec, true, "", f) else mAudio = Tap(uri, name, sec, false, "", f)
                 manualWarn = when {
                     p == null -> "Non riesco a leggere $name."
                     isVideo && !p.hasVideo -> "$name non contiene una traccia video."
