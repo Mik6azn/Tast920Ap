@@ -303,9 +303,11 @@ class MainActivity : Activity() {
             text = manualWarn
         } else if (v != null && a == null) {
             text = "Scegli l'audio da abbinare a ${v.name}."
+            if (v.hint.isNotEmpty()) text += "\n${v.hint}"
             color = c(R.color.accent)
         } else if (a != null && v == null) {
             text = "Scegli il video da abbinare a ${a.name}."
+            if (a.hint.isNotEmpty()) text += "\n${a.hint}"
             color = c(R.color.accent)
         } else if (v != null && a != null && abs(v.seconds - a.seconds) >= 1) {
             text = "Durate diverse: il file finale dura quanto il più lungo."

@@ -38,7 +38,7 @@ data class Probe(val hasVideo: Boolean, val hasAudio: Boolean, val videoUs: Long
 }
 
 /** File da portare nella modalità manuale. */
-data class Tap(val uri: Uri, val name: String, val seconds: Int, val isVideo: Boolean)
+data class Tap(val uri: Uri, val name: String, val seconds: Int, val isVideo: Boolean, val hint: String = "")
 
 /** Una riga dell'elenco dei risultati. tone: 0 ok, 1 avviso, 2 neutro, 3 evidenziato. */
 data class Item(val lead: String, val tone: Int, val title: String, val sub: String, val tap: Tap? = null)
@@ -393,26 +393,58 @@ object Engine {
             }
         }
 
+        // Elenco "nome (durata)" dei file indicati
+        fun nameList(es: List<Entry>): String = es.joinToString(", ") { "${it.doc.name} (${fmt(it.sec)})" }
+
+        // Il file più vicino come durata, anche fuori tolleranza
+        fun closest(target: Int, pool: List<Entry>): String {
+            val best = pool.minByOrNull { abs(it.sec - target) } ?: return ""
+            val diff = best.sec - target
+            val sign = if (diff >= 0) "+" else "\u2212"
+            return "il più vicino è ${best.doc.name} (${fmt(best.sec)}, $sign${abs(diff)} s)"
+        }
+
+        class Open(val e: Entry, val isVideo: Boolean, val sub: String, val hint: String, val tone: Int)
+
         val pairs = ArrayList<Pair<Entry, Entry>>()
-        val ambiguous = ArrayList<Pair<Entry, String>>()
-        val noAudio = ArrayList<Entry>()
-        val noVideo = ArrayList<Entry>()
+        val open = ArrayList<Open>()
         val vCand = videos.map { v -> audios.filter { abs(it.sec - v.sec) <= tol } }
         val aCand = audios.map { a -> videos.filter { abs(a.sec - it.sec) <= tol } }
+        val pairedAudio = HashSet<Int>()
         for ((i, v) in videos.withIndex()) {
             val cand = vCand[i]
-            if (cand.isEmpty()) {
-                noAudio.add(v)
-            } else if (cand.size == 1 && aCand[audios.indexOf(cand[0])].size == 1) {
+            if (cand.size == 1 && aCand[audios.indexOf(cand[0])].size == 1) {
                 pairs.add(Pair(v, cand[0]))
-            } else if (cand.size > 1) {
-                ambiguous.add(Pair(v, "${cand.size} audio compatibili"))
+                pairedAudio.add(audios.indexOf(cand[0]))
+            }
+        }
+        for ((i, v) in videos.withIndex()) {
+            val cand = vCand[i]
+            if (cand.size == 1 && pairedAudio.contains(audios.indexOf(cand[0]))) continue
+            if (cand.isEmpty()) {
+                val near = closest(v.sec, audios)
+                val sub = if (near.isEmpty()) "nessun audio abbinabile" else "nessun audio compatibile · $near"
+                open.add(Open(v, true, sub, near.replaceFirstChar { it.uppercase() }, 2))
             } else {
-                ambiguous.add(Pair(v, "audio compatibile anche con un altro video"))
+                val names = nameList(cand)
+                val others = cand.flatMap { a -> aCand[audios.indexOf(a)] }.filter { it !== v }.distinct()
+                var sub = if (cand.size == 1) "audio compatibile: $names" else "audio compatibili: $names"
+                if (others.isNotEmpty()) sub += " · conteso con ${others.joinToString(", ") { it.doc.name }}"
+                open.add(Open(v, true, sub, "Compatibili: $names", 1))
             }
         }
         for ((j, a) in audios.withIndex()) {
-            if (aCand[j].isEmpty()) noVideo.add(a)
+            if (pairedAudio.contains(j)) continue
+            val cand = aCand[j]
+            if (cand.isEmpty()) {
+                val near = closest(a.sec, videos)
+                val sub = if (near.isEmpty()) "nessun video abbinabile" else "nessun video compatibile · $near"
+                open.add(Open(a, false, sub, near.replaceFirstChar { it.uppercase() }, 2))
+            } else {
+                val names = nameList(cand)
+                val sub = if (cand.size == 1) "video compatibile: $names" else "video compatibili: $names"
+                open.add(Open(a, false, sub, "Compatibili: $names", 1))
+            }
         }
 
         for ((i, pr) in pairs.withIndex()) {
@@ -434,14 +466,10 @@ object Engine {
         }
         progress(if (pairs.isEmpty()) "Nessuna coppia trovata" else "Finito", 100)
 
-        for ((v, text) in ambiguous) {
-            item(Item(FILM, 1, v.doc.name, text, Tap(v.doc.uri, v.doc.name, v.sec, true)))
-        }
-        for (v in noAudio) {
-            item(Item(FILM, 2, v.doc.name, "nessun audio abbinabile", Tap(v.doc.uri, v.doc.name, v.sec, true)))
-        }
-        for (a in noVideo) {
-            item(Item(NOTE, 2, a.doc.name, "nessun video abbinabile", Tap(a.doc.uri, a.doc.name, a.sec, false)))
+        for (o in open.sortedBy { it.tone }) {
+            val lead = if (o.isVideo) FILM else NOTE
+            val title = "${o.e.doc.name} (${fmt(o.e.sec)})"
+            item(Item(lead, o.tone, title, o.sub, Tap(o.e.doc.uri, o.e.doc.name, o.e.sec, o.isVideo, o.hint)))
         }
         for (d in complete) {
             item(Item(FILM + NOTE, 2, d.name, "completo, escluso"))
