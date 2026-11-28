@@ -95,6 +95,39 @@ object Engine {
         return out
     }
 
+    private fun walk(cr: ContentResolver, tree: Uri, parentId: String, depth: Int, out: MutableList<Doc>) {
+        val query = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
+        val cols = arrayOf(
+            Document.COLUMN_DOCUMENT_ID,
+            Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_SIZE,
+            Document.COLUMN_MIME_TYPE
+        )
+        val dirs = ArrayList<String>()
+        cr.query(query, cols, null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0) ?: continue
+                val mime = c.getString(3) ?: ""
+                if (mime == Document.MIME_TYPE_DIR) {
+                    dirs.add(id)
+                } else {
+                    val size = if (c.isNull(2)) 0L else c.getLong(2)
+                    out.add(Doc(c.getString(1) ?: "", size, DocumentsContract.buildDocumentUriUsingTree(tree, id)))
+                }
+            }
+        }
+        if (depth < 8) {
+            for (id in dirs) walk(cr, tree, id, depth + 1, out)
+        }
+    }
+
+    /** Tutti i file della cartella scelta e delle sue sottocartelle, come se fossero in un'unica cartella. */
+    fun listAll(cr: ContentResolver, tree: Uri): List<Doc> {
+        val out = ArrayList<Doc>()
+        walk(cr, tree, DocumentsContract.getTreeDocumentId(tree), 0, out)
+        return out
+    }
+
     fun displayName(cr: ContentResolver, uri: Uri): String? =
         cr.query(uri, arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
@@ -209,22 +242,26 @@ object Engine {
     // ---------------------------------------------------------------- modalità "Converti"
 
     private class Piece(val pos: Long, val ts: Long, val doc: Doc)
-    private class Job(val key: String, val pieces: List<Piece>, val total: Long)
+    private class Group(val key: String) {
+        val pieces = ArrayList<Piece>()
+    }
+    private class Job(val label: String, val outName: String, val pieces: List<Piece>, val total: Long)
 
     fun convert(
         cr: ContentResolver, src: Uri, dst: Uri, deleteExo: Boolean,
         progress: (String, Int) -> Unit, item: (Item) -> Unit
     ) {
-        val groups = LinkedHashMap<String, MutableList<Piece>>()
-        for (d in children(cr, src)) {
+        val groups = LinkedHashMap<String, Group>()
+        for (d in listAll(cr, src)) {
             if (!d.name.endsWith(".exo", true)) continue
             val m = EXO.matchEntire(d.name)
             if (m == null) {
                 item(Item(WARN, 1, d.name, "nome non riconosciuto, ignorato"))
                 continue
             }
-            val list = groups.getOrPut(m.groupValues[1]) { mutableListOf() }
-            list.add(Piece(m.groupValues[2].toLong(), m.groupValues[3].toLong(), d))
+            val key = m.groupValues[1]
+            val g = groups.getOrPut(key) { Group(key) }
+            g.pieces.add(Piece(m.groupValues[2].toLong(), m.groupValues[3].toLong(), d))
         }
         if (groups.isEmpty()) {
             item(Item(WARN, 1, "Nessun file .exo valido", "controlla la cartella scelta"))
@@ -232,22 +269,23 @@ object Engine {
         }
 
         val jobs = ArrayList<Job>()
-        for (key in groups.keys.sortedWith(compareBy<String>({ sortKey(it) }, { it }))) {
+        for (g in groups.values.sortedWith(compareBy<Group>({ sortKey(it.key) }, { it.key }))) {
+            val label = g.key
             // se ci sono due pezzi alla stessa posizione tengo il più recente
             val byPos = HashMap<Long, Piece>()
-            for (p in groups[key].orEmpty()) {
+            for (p in g.pieces) {
                 val old = byPos[p.pos]
                 if (old == null || p.ts > old.ts) byPos[p.pos] = p
             }
             val ordered = byPos.values.sortedBy { it.pos }
             val head = ordered[0]
             if (head.pos != 0L) {
-                item(Item(WARN, 1, key, "manca il pezzo iniziale"))
+                item(Item(WARN, 1, label, "manca il pezzo iniziale"))
                 continue
             }
             val header = readHeader(cr, head.doc.uri)
             if (header == null || String(header, 4, 4, Charsets.ISO_8859_1) != "ftyp") {
-                item(Item(WARN, 1, key, "formato non MP4, saltato"))
+                item(Item(WARN, 1, label, "formato non MP4, saltato"))
                 continue
             }
             var expected = 0L
@@ -260,10 +298,10 @@ object Engine {
                 expected = p.pos + p.doc.size
             }
             if (gapAt >= 0L) {
-                item(Item(WARN, 1, key, "buco nei dati a byte $gapAt, saltato"))
+                item(Item(WARN, 1, label, "buco nei dati a byte $gapAt, saltato"))
                 continue
             }
-            jobs.add(Job(key, ordered, expected))
+            jobs.add(Job(label, "${g.key}.MP4", ordered, expected))
         }
         if (jobs.isEmpty()) {
             progress("Nessun video da creare", 100)
@@ -276,7 +314,7 @@ object Engine {
         for ((i, job) in jobs.withIndex()) {
             val label = "File ${i + 1} di ${jobs.size}"
             progress(label, (done * 100 / totalAll).toInt())
-            val outName = "${job.key}.MP4"
+            val outName = job.outName
             val out = createFile(cr, dst, outName)
             if (out == null) {
                 item(Item(WARN, 1, outName, "non riesco a creare il file"))
