@@ -299,7 +299,8 @@ object Engine {
     private class Job(
         val label: String, val outName: String, val pieces: List<Piece>, val total: Long,
         /** pezzi doppi (stessa posizione, più vecchi): non servono per l'unione */
-        val extra: List<Doc>
+        val extra: List<Doc>,
+        val plan: JoinPlan
     )
 
     private fun tryDelete(cr: ContentResolver, uri: Uri): Boolean =
@@ -379,21 +380,17 @@ object Engine {
                 item(Item(TRASH, 1, label, "formato non MP4\n" + deleteExoPieces(cr, allDocs)))
                 continue
             }
-            var expected = 0L
-            var gapAt = -1L
-            for (p in ordered) {
-                if (p.pos != expected) {
-                    gapAt = expected
-                    break
-                }
-                expected = p.pos + p.doc.size
-            }
-            if (gapAt >= 0L) {
-                item(Item(TRASH, 1, label, "buco nei dati a byte $gapAt\n" + deleteExoPieces(cr, allDocs)))
+            // buchi piccoli riempiti con zeri, byte doppi saltati
+            val plan = planJoin(
+                LongArray(ordered.size) { ordered[it].pos },
+                LongArray(ordered.size) { ordered[it].doc.size }
+            )
+            if (plan.tooBigAt >= 0L) {
+                item(Item(TRASH, 1, label, "buco nei dati troppo grande (oltre 1 MB) a byte ${plan.tooBigAt}\n" + deleteExoPieces(cr, allDocs)))
                 continue
             }
             val used = ordered.map { it.doc }.toSet()
-            jobs.add(Job(label, "${g.key}.MP4", ordered, expected, allDocs.filter { it !in used }))
+            jobs.add(Job(label, "${g.key}.MP4", ordered, plan.total, allDocs.filter { it !in used }, plan))
         }
         if (jobs.isEmpty()) {
             progress("Nessun video da creare", 100)
@@ -403,6 +400,7 @@ object Engine {
         val totalAll = max(1L, jobs.sumOf { it.total })
         var done = 0L
         val buf = ByteArray(1 shl 20)
+        val zeros = ByteArray(64 * 1024)
         for ((i, job) in jobs.withIndex()) {
             val label = "File ${i + 1} di ${jobs.size}"
             progress(label, (done * 100 / totalAll).toInt())
@@ -416,9 +414,26 @@ object Engine {
             try {
                 val os = cr.openOutputStream(out, "w") ?: throw IllegalStateException("scrittura non disponibile")
                 os.use { o ->
-                    for (p in job.pieces) {
+                    for ((k, p) in job.pieces.withIndex()) {
+                        val step = job.plan.steps[k]
+                        // byte mancanti prima di questo pezzo: li scrivo come zeri
+                        var fill = step.fill
+                        while (fill > 0L) {
+                            val n = min(fill, zeros.size.toLong()).toInt()
+                            o.write(zeros, 0, n)
+                            fill -= n
+                            done += n
+                        }
+                        if (!step.use) continue
                         val ins = cr.openInputStream(p.doc.uri) ?: throw IllegalStateException("lettura non disponibile")
                         ins.use { s ->
+                            // byte già scritti dal pezzo precedente: li salto
+                            var toSkip = step.skip
+                            while (toSkip > 0L) {
+                                val n = s.read(buf, 0, min(toSkip, buf.size.toLong()).toInt())
+                                if (n < 0) break
+                                toSkip -= n
+                            }
                             while (true) {
                                 val n = s.read(buf)
                                 if (n < 0) break
@@ -436,11 +451,17 @@ object Engine {
                     // copia riuscita ma dentro non c'è né audio né video: file inutile
                     tryDelete(cr, out)
                     val docs = job.pieces.map { it.doc } + job.extra
-                    item(Item(TRASH, 1, job.label, "né video né audio\n" + deleteExoPieces(cr, docs)))
+                    val why = if (job.plan.filled > 0L) "illeggibile anche riempiendo i byte mancanti" else "né video né audio"
+                    item(Item(TRASH, 1, job.label, why + "\n" + deleteExoPieces(cr, docs)))
                     continue
                 }
                 val kind = if (pr != null) kindLabel(pr.kind) else "tipo non riconosciuto"
                 var sub = "$kind · ${job.pieces.size} pezzi · ${"%.1f".format(job.total / 1048576.0)} MB"
+                if (job.plan.filled > 0L) {
+                    val punti = if (job.plan.gaps == 1) "1 punto" else "${job.plan.gaps} punti"
+                    sub += "\n$WARN riempiti ${job.plan.filled} byte mancanti ($punti)"
+                }
+                if (job.plan.skipped > 0L) sub += "\nsaltati ${job.plan.skipped} byte doppi"
                 if (pr != null) sub += "\n" + durFmt(pr.seconds, pr.format)
                 if (deleteExo) {
                     if (sizeOk && readable) {
@@ -450,7 +471,7 @@ object Engine {
                     }
                 }
                 val good = sizeOk && readable
-                item(Item(if (good) CHECK else WARN, if (good) 0 else 1, outName, sub))
+                item(Item(if (good) CHECK else WARN, if (good && job.plan.filled == 0L) 0 else 1, outName, sub))
             } catch (e: Exception) {
                 deleteDoc(cr, out)
                 item(Item(WARN, 1, outName, "errore: ${e.message ?: e.javaClass.simpleName}"))
