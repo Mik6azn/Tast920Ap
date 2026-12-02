@@ -386,7 +386,7 @@ object Engine {
                 LongArray(ordered.size) { ordered[it].doc.size }
             )
             if (plan.tooBigAt >= 0L) {
-                item(Item(TRASH, 1, label, "buco nei dati troppo grande (oltre 1 MB) a byte ${plan.tooBigAt}\n" + deleteExoPieces(cr, allDocs)))
+                item(Item(TRASH, 1, label, "buchi nei dati oltre 4 GB in totale (posizioni non valide)\n" + deleteExoPieces(cr, allDocs)))
                 continue
             }
             val used = ordered.map { it.doc }.toSet()
@@ -445,32 +445,57 @@ object Engine {
                     }
                 }
                 val sizeOk = sizeOf(cr, out) == job.total
-                val pr = probe(cr, out)
+                var final = out
+                var holeNote = ""
+                var repaired = false
+                if (sizeOk && job.plan.filled > 0L) {
+                    // Ci sono dei buchi: tengo solo fotogrammi e audio intatti in un nuovo MP4
+                    progress("Riparo $outName", (done * 100 / totalAll).toInt())
+                    val fixedName = "${job.label}.riparato.MP4"
+                    val r = repair(cr, out, dst, fixedName, job.plan.holes)
+                    val fixed = r.uri
+                    if (fixed != null && probe(cr, fixed)?.let { it.kind != "none" } == true) {
+                        tryDelete(cr, out)
+                        final = renameTo(cr, fixed, outName) ?: fixed
+                        repaired = true
+                        holeNote = "parte mancante saltata (${r.info})"
+                    } else {
+                        if (fixed != null) tryDelete(cr, fixed)
+                        holeNote = "riparazione non riuscita (${r.err ?: "file non leggibile"}): " +
+                            "tenuto il file con la parte mancante vuota, prova ad aprirlo con VLC"
+                    }
+                }
+                val pr = probe(cr, final)
                 val readable = pr != null && pr.kind != "none"
-                if (sizeOk && !readable && !hasMediaInside(cr, out)) {
-                    // copia riuscita ma dentro non c'è né audio né video: file inutile
-                    tryDelete(cr, out)
+                if (sizeOk && !readable && !hasMediaInside(cr, final)) {
+                    // copia riuscita ma dentro non c'è niente di recuperabile
+                    tryDelete(cr, final)
                     val docs = job.pieces.map { it.doc } + job.extra
-                    val why = if (job.plan.filled > 0L) "illeggibile anche riempiendo i byte mancanti" else "né video né audio"
+                    val why = if (job.plan.filled > 0L) "illeggibile: mancano anche i dati dell'intestazione" else "né video né audio"
                     item(Item(TRASH, 1, job.label, why + "\n" + deleteExoPieces(cr, docs)))
                     continue
                 }
                 val kind = if (pr != null) kindLabel(pr.kind) else "tipo non riconosciuto"
-                var sub = "$kind · ${job.pieces.size} pezzi · ${"%.1f".format(job.total / 1048576.0)} MB"
+                val mb = (if (repaired) sizeOf(cr, final) else job.total) / 1048576.0
+                var sub = "$kind · ${job.pieces.size} pezzi · ${"%.1f".format(mb)} MB"
                 if (job.plan.filled > 0L) {
                     val punti = if (job.plan.gaps == 1) "1 punto" else "${job.plan.gaps} punti"
-                    sub += "\n$WARN riempiti ${job.plan.filled} byte mancanti ($punti)"
+                    val missMb = "%.1f".format(job.plan.filled / 1048576.0)
+                    // stima dei secondi persi in proporzione ai byte mancanti
+                    val est = if (pr != null && pr.seconds > 0 && job.total > 0L)
+                        " (circa ${(pr.seconds * job.plan.filled / job.total).coerceAtLeast(1L)} s)" else ""
+                    sub += "\n$WARN mancavano $missMb MB$est in $punti: $holeNote"
                 }
                 if (job.plan.skipped > 0L) sub += "\nsaltati ${job.plan.skipped} byte doppi"
                 if (pr != null) sub += "\n" + durFmt(pr.seconds, pr.format)
+                val good = sizeOk && (readable || job.plan.filled > 0L)
                 if (deleteExo) {
-                    if (sizeOk && readable) {
+                    if (good) {
                         sub += " · " + deleteExoPieces(cr, job.pieces.map { it.doc } + job.extra)
                     } else {
                         sub += " · .exo NON eliminati (controllo fallito)"
                     }
                 }
-                val good = sizeOk && readable
                 item(Item(if (good) CHECK else WARN, if (good && job.plan.filled == 0L) 0 else 1, outName, sub))
             } catch (e: Exception) {
                 deleteDoc(cr, out)
@@ -760,6 +785,199 @@ object Engine {
             i = t.count
         }
         override fun firstTime(): Long = first
+    }
+
+    /** Campioni scelti di una traccia, letti col lettore interno. */
+    private class IdxSrc(
+        private val ch: FileChannel, private val t: Mp4Track, private val idx: IntArray
+    ) : Src() {
+        private var k = 0
+        private val first: Long
+        override val name: String = "lettore interno"
+        override val maxSize: Int = t.maxSize
+
+        init {
+            var m = Long.MAX_VALUE
+            for (i in idx) {
+                val p = t.ptsUs(i)
+                if (p < m) m = p
+            }
+            first = if (m == Long.MAX_VALUE) 0L else m
+        }
+
+        override fun more(): Boolean = k < idx.size
+        override fun time(): Long = t.ptsUs(idx[k])
+        override fun read(buf: ByteBuffer): Int {
+            val i = idx[k]
+            val size = t.size(i)
+            if (size > buf.capacity()) return -1
+            buf.clear()
+            buf.limit(size)
+            var p = t.offset(i)
+            while (buf.hasRemaining()) {
+                val n = ch.read(buf, p)
+                if (n <= 0) return -1
+                p += n
+            }
+            return size
+        }
+        override fun isSync(): Boolean = t.isSync(idx[k])
+        override fun advance() {
+            k++
+        }
+        override fun stop() {
+            k = idx.size
+        }
+        override fun firstTime(): Long = first
+    }
+
+    private class RepairOut(val uri: Uri?, val err: String?, val info: String)
+
+    private fun renameTo(cr: ContentResolver, uri: Uri, name: String): Uri? =
+        try {
+            DocumentsContract.renameDocument(cr, uri, name)
+        } catch (e: Exception) {
+            null
+        }
+
+    /**
+     * Crea un nuovo MP4 con i soli campioni intatti del file "src", saltando quelli che
+     * toccano i buchi. I tempi restano quelli originali, così audio e video restano allineati
+     * e nel punto mancante il video fa un salto.
+     */
+    private fun repair(cr: ContentResolver, src: Uri, dst: Uri, outName: String, holes: List<LongRange>): RepairOut {
+        val parsed = openParsed(cr, src) ?: return RepairOut(null, "non riesco a leggere il file", "")
+        val pfd = try {
+            cr.openFileDescriptor(src, "r")
+        } catch (e: Exception) {
+            null
+        }
+        if (pfd == null) {
+            try {
+                parsed.stream.close()
+            } catch (ignored: Exception) {
+            }
+            return RepairOut(null, "non riesco ad aprire il file", "")
+        }
+        val ex = MediaExtractor()
+        var outPfd: ParcelFileDescriptor? = null
+        var muxer: MediaMuxer? = null
+        var created: Uri? = null
+        var ok = false
+        try {
+            ex.setDataSource(pfd.fileDescriptor)
+            val vi = findTrack(ex, "video/")
+            val ai = findTrack(ex, "audio/")
+            val rdr = parsed.reader
+            val ch = parsed.stream.channel
+            val srcs = ArrayList<Src>()
+            val fmts = ArrayList<MediaFormat>()
+            var lostV = 0
+            var lostA = 0
+            val tv = if (vi >= 0) rdr.track("vide") else null
+            if (tv != null && tv.count > 0) {
+                val idx = keptSamples(tv, holes, rdr.fileSize, true)
+                lostV = tv.count - idx.size
+                if (idx.isNotEmpty()) {
+                    srcs.add(IdxSrc(ch, tv, idx))
+                    fmts.add(ex.getTrackFormat(vi))
+                }
+            }
+            val ta = if (ai >= 0) rdr.track("soun") else null
+            if (ta != null && ta.count > 0) {
+                val idx = keptSamples(ta, holes, rdr.fileSize, false)
+                lostA = ta.count - idx.size
+                if (idx.isNotEmpty()) {
+                    srcs.add(IdxSrc(ch, ta, idx))
+                    fmts.add(ex.getTrackFormat(ai))
+                }
+            }
+            if (srcs.isEmpty()) return RepairOut(null, "nessun campione intatto", "")
+
+            val out = createFile(cr, dst, outName) ?: return RepairOut(null, "non riesco a creare il file", "")
+            created = out
+            val p = cr.openFileDescriptor(out, "rw") ?: return RepairOut(null, "non riesco a scrivere il file", "")
+            outPfd = p
+            val m = MediaMuxer(p.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = m
+            if (vi >= 0) {
+                val vf = ex.getTrackFormat(vi)
+                if (vf.containsKey(MediaFormat.KEY_ROTATION)) m.setOrientationHint(vf.getInteger(MediaFormat.KEY_ROTATION))
+            }
+            val outTracks = IntArray(srcs.size) { m.addTrack(fmts[it]) }
+            m.start()
+
+            // stessa base per tutte le tracce: audio e video vengono dallo stesso file
+            var base = Long.MAX_VALUE
+            for (sr in srcs) base = min(base, sr.firstTime())
+            base = max(0L, base)
+            var biggest = 4 shl 20
+            for (sr in srcs) biggest = max(biggest, sr.maxSize)
+            val buf = ByteBuffer.allocate(biggest)
+            val info = MediaCodec.BufferInfo()
+            var written = 0L
+            while (true) {
+                var pick = -1
+                var best = Long.MAX_VALUE
+                for (k in srcs.indices) {
+                    val sr = srcs[k]
+                    if (sr.more()) {
+                        val t = sr.time()
+                        if (pick < 0 || t < best) {
+                            pick = k
+                            best = t
+                        }
+                    }
+                }
+                if (pick < 0) break
+                val sr = srcs[pick]
+                val size = sr.read(buf)
+                if (size < 0) {
+                    sr.stop()
+                    continue
+                }
+                if (size == 0) {
+                    sr.advance()
+                    continue
+                }
+                buf.position(0)
+                buf.limit(size)
+                val flags = if (sr.isSync()) MediaCodec.BUFFER_FLAG_SYNC_FRAME else 0
+                info.set(0, size, max(0L, sr.time() - base), flags)
+                m.writeSampleData(outTracks[pick], buf, info)
+                written++
+                sr.advance()
+            }
+            if (written == 0L) return RepairOut(null, "nessun campione scritto", "")
+            m.stop()
+            ok = true
+            val parts = ArrayList<String>()
+            if (lostV > 0) parts.add("tolti $lostV fotogrammi rovinati")
+            if (lostA > 0) parts.add("tolti $lostA blocchi audio rovinati")
+            return RepairOut(out, null, if (parts.isEmpty()) "nessun campione rovinato" else parts.joinToString(", "))
+        } catch (e: Exception) {
+            return RepairOut(null, e.message ?: e.javaClass.simpleName, "")
+        } finally {
+            try {
+                muxer?.release()
+            } catch (ignored: Exception) {
+            }
+            try {
+                outPfd?.close()
+            } catch (ignored: Exception) {
+            }
+            ex.release()
+            try {
+                pfd.close()
+            } catch (ignored: Exception) {
+            }
+            try {
+                parsed.stream.close()
+            } catch (ignored: Exception) {
+            }
+            val c = created
+            if (!ok && c != null) tryDelete(cr, c)
+        }
     }
 
     /** File aperto con il lettore interno: lo stream va chiuso alla fine. */

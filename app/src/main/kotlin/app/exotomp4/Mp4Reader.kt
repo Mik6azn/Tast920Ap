@@ -94,6 +94,9 @@ class Mp4Reader(private val ch: FileChannel) {
     val tracks = LinkedHashMap<Int, Mp4Track>()
     var error: String? = null
         private set
+    /** Quante volte la lettura ha dovuto saltare dati rovinati per ritrovare un frammento. */
+    var resyncs = 0
+        private set
 
     private class Box(val type: String, val start: Long, val body: Long, val end: Long)
     private class Trex(val duration: Long, val size: Long, val flags: Long)
@@ -103,17 +106,58 @@ class Mp4Reader(private val ch: FileChannel) {
 
     fun parse(): Mp4Reader {
         try {
-            for (b in kidsIn(0L, fileSize)) {
+            var pos = 0L
+            while (pos + 8 <= fileSize) {
+                val b = header(pos, fileSize)
+                if (b == null || !plausible(b.type)) {
+                    // dati mancanti (riempiti con zeri) o rovinati: cerco il frammento successivo
+                    val next = findBox("moof", pos + 1)
+                    if (next < 0L) break
+                    resyncs++
+                    pos = next
+                    continue
+                }
                 structure.add(b.type)
                 when (b.type) {
                     "moov" -> parseMoov(b)
                     "moof" -> parseMoof(b)
                 }
+                if (b.end <= pos) break
+                pos = b.end
             }
         } catch (e: Exception) {
             note(e)
         }
         return this
+    }
+
+    /** Un tipo di blocco vero è fatto di 4 lettere, cifre o spazi. */
+    private fun plausible(type: String): Boolean =
+        type.length == 4 && type.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == ' ' }
+
+    /** Posizione del primo blocco del tipo indicato a partire da "from", oppure -1. */
+    private fun findBox(type: String, from: Long): Long {
+        val sig = type.toByteArray(Charsets.ISO_8859_1)
+        val chunk = 1 shl 20
+        var p = from
+        while (p + 8 <= fileSize) {
+            val len = min(chunk.toLong(), fileSize - p).toInt()
+            val bb = read(p, len)
+            val a = bb.array()
+            val n = bb.remaining()
+            var i = 4
+            while (i + 4 <= n) {
+                if (a[i] == sig[0] && a[i + 1] == sig[1] && a[i + 2] == sig[2] && a[i + 3] == sig[3]) {
+                    val start = p + i - 4
+                    val h = header(start, fileSize)
+                    if (h != null && h.type == type && h.end - h.body >= 8) return start
+                }
+                i++
+            }
+            if (p + len >= fileSize || len <= 8) break
+            p += len - 8
+        }
+        return -1L
     }
 
     /** La traccia del tipo indicato ("soun" o "vide") con più campioni. */
